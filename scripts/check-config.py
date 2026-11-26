@@ -55,6 +55,20 @@ def check_app(backup):
     print('通过：应用配置仅改变端口、APP_URL、TRUST_PROXY；业务卷及其余环境变量保持一致。')
 
 
+def check_acme():
+    try:
+        directory = json.load(sys.stdin)
+    except (ValueError, UnicodeError):
+        raise SystemExit('ACME directory 响应不是有效 JSON；尚未通过证书申请前置检查。') from None
+    require(isinstance(directory, dict), 'ACME directory 响应结构不正确。')
+    meta = directory.get('meta', {})
+    require(isinstance(meta, dict), 'ACME directory 的 meta 结构不正确。')
+    profiles = meta.get('profiles', {})
+    require(isinstance(profiles, dict) and 'shortlived' in profiles,
+            'ACME directory 未公布 shortlived profile；不能按目标申请 IP 证书。')
+    print('ACME 出站 HTTPS、directory JSON 及 shortlived profile 检查通过。')
+
+
 def check_caddy(path):
     c = read(path)
     require(c['admin']['listen'] == '127.0.0.1:2019', '管理 API 不是容器回环地址')
@@ -90,5 +104,7 @@ if __name__ == '__main__':
         check_app(Path(sys.argv[2]))
     elif sys.argv[1] == 'caddy':
         check_caddy(Path(sys.argv[2]))
+    elif sys.argv[1] == 'acme':
+        check_acme()
     else:
-        raise SystemExit('Usage: check-config.py app BACKUP_DIR | caddy JSON_FILE')
+        raise SystemExit('Usage: check-config.py app BACKUP_DIR | caddy JSON_FILE | acme < DIRECTORY_JSON')

@@ -12,7 +12,18 @@ TASK_CA=https://acme-v02.api.letsencrypt.org/directory
 TASK_BACKUP=
 
 die() { printf '%s\n' "$*" >&2; exit 1; }
-trap 'printf "步骤失败，未自动回滚。备份：%s；请保留报错并按 README 回滚。\n" "${TASK_BACKUP:-尚未创建}" >&2' ERR
+on_error() {
+  local task_status=$?
+  trap - ERR
+  printf '步骤失败（退出码 %s）。备份：%s。\n' "$task_status" "${TASK_BACKUP:-尚未创建}" >&2
+  if [[ -n $TASK_BACKUP && -f $TASK_BACKUP/DEPLOY_STARTED ]]; then
+    printf '已进入服务切换阶段；请保留报错，核查运行状态并按 README 决定回滚。\n' >&2
+  else
+    printf '尚未进入服务切换阶段，无需回滚服务。修复失败项后再继续。\n' >&2
+  fi
+  exit "$task_status"
+}
+trap on_error ERR
 [[ $EUID -eq 0 ]] || die '请用 sudo bash scripts/migrate.sh 执行。'
 [[ $(uname -s) == Linux ]] || die '此脚本只用于目标 Ubuntu 服务器。'
 for task_command in docker python3 curl tar ss timedatectl; do
@@ -71,8 +82,7 @@ case ${1:-} in
     if docker ps -a --filter label=com.docker.compose.project=edge-proxy --format '{{.ID}}' | grep -q .; then
       die '已有 edge-proxy 项目容器，停止以避免覆盖。'
     fi
-    curl -fsS --connect-timeout 10 --max-time 20 "$TASK_CA" | python3 -c \
-      'import json,sys; d=json.load(sys.stdin); assert "shortlived" in d["meta"]["profiles"]; print("ACME 出站连接及 shortlived profile 检查通过")'
+    bash "$TASK_ROOT/scripts/check-acme.sh" "$TASK_CA"
 
     TASK_BACKUP=/var/backups/edge-proxy-infra/$(date -u +%Y%m%dT%H%M%SZ)-$$
     install -d -m 0700 "$TASK_BACKUP"

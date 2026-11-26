@@ -1,6 +1,6 @@
 # 独立 Caddy 公网入口与双应用部署
 
-这是一个独立的基础设施 Git 项目，不包含 Classroom Inbox 源码、密钥、数据库或证书。服务器部署目录为 `/opt/edge-proxy`。应用 A 直接通过 HTTP 8080 对外服务；本项目的 Caddy 为未来应用 B 提供 HTTPS 入口。
+这是一个独立的基础设施 Git 项目，不包含 Classroom Inbox 源码、密钥、数据库或证书。服务器部署目录为 `/opt/edge-proxy-infra`。应用 A 直接通过 HTTP 8080 对外服务；本项目的 Caddy 为未来应用 B 提供 HTTPS 入口。
 
 ## 已核实的现状与边界
 
@@ -61,6 +61,8 @@ flowchart LR
 | `templates/second-app/.env.example` | B 的真实部署参数占位符 |
 | `scripts/migrate.sh` | prepare / deploy / verify / rollback 四阶段迁移 |
 | `scripts/check-config.py` | 配置差异、环境漂移、卷及 ACME 配置检查 |
+| `scripts/check-acme.sh` | 先检查 HTTPS 传输，再解析 ACME directory，失败保留 curl 退出码 |
+| `scripts/diagnose-acme.sh` | 只读检查 DNS、地址族、TLS 阶段和容器出站 |
 
 原 Classroom Inbox 项目的 `compose.yaml` 和 `compose.http.yaml` 现已同步修改为只运行 app、直接发布 8080；本独立项目根目录的 `compose.yaml` 只运行 Caddy。
 
@@ -143,12 +145,12 @@ git push -u origin HEAD
 
 以上 Git 命令在本独立项目根目录执行。`YOUR_GIT_REPOSITORY_URL` 替换为自己的空仓库 URL。没有创建远端仓库，也没有执行推送。
 
-服务器可将此 Git 项目克隆到 `/opt/edge-proxy`。目录已有内容时先检查，不覆盖。也可将不含 `.git` 的交付压缩包上传后解压到该目录；不要上传整个 Classroom Inbox 仓库。
+服务器可将此 Git 项目克隆到 `/opt/edge-proxy-infra`。目录已有内容时先检查，不覆盖。也可将不含 `.git` 的交付压缩包上传后解压到该目录；不要上传整个 Classroom Inbox 仓库。
 
 ```bash
 # 服务器，填写自己的 Git 仓库 URL；目录应尚不存在
-sudo git clone YOUR_GIT_REPOSITORY_URL /opt/edge-proxy
-cd /opt/edge-proxy
+sudo git clone YOUR_GIT_REPOSITORY_URL /opt/edge-proxy-infra
+cd /opt/edge-proxy-infra
 ```
 
 ## 第一步：备份与准备，不切换服务
@@ -156,7 +158,7 @@ cd /opt/edge-proxy
 脚本专门针对上文已经检查的现有服务器，原业务路径固定为 `/opt/classroom-inbox`，公网 IP 固定为 `113.44.1.240`。若目标环境变了，先重新检查并调整脚本和模板，不要直接执行。
 
 ```bash
-cd /opt/edge-proxy
+cd /opt/edge-proxy-infra
 sudo bash scripts/migrate.sh prepare
 ```
 
@@ -168,12 +170,37 @@ sudo bash scripts/migrate.sh prepare
 
 prepare 会拒绝覆盖已有 `.env`、候选文件或迁移状态。失败时保留现场，不自动删文件；先检查报错。如果要重新准备，先将上次文件移到受控备份目录，再明确重做，不盲目重复执行。
 
+## prepare 出现 SSL connection timeout
+
+`curl: (28) SSL connection timeout` 表示向 ACME 服务发起 HTTPS 连接时超时。它检查的是服务器的**出站**网络，与让外部访问本机 443 的入站规则是两个方向。仅凭这条错误，尚不能确定是 IPv6、目标路由、TLS 流量过滤还是其他网络故障。
+
+旧版脚本将 curl 失败后的空响应继续传给 Python，因而产生 JSONDecodeError；Ubuntu apport 随后的 `.../-c` 错误是异常报告的二次错误，不代表项目文件夹名称错误。新版先检查请求退出状态，只有成功响应才进入 JSON/profile 校验，不跳过 ACME 检查。
+
+若输出为“备份：尚未创建”，此阶段尚未生成迁移配置或切换服务，无需回滚。保持原应用和旧 Caddy 运行，先更新本独立项目的脚本，再运行：
+
+```bash
+cd /opt/edge-proxy-infra
+sudo bash scripts/diagnose-acme.sh
+```
+
+诊断不会修改 DNS、路由、防火墙、容器或部署文件，也不申请证书。输出包含 DNS、默认/IPv4/IPv6 对比、TCP 与 TLS 耗时、staging/普通 HTTPS 对比及现有 Caddy 容器的请求结果。只输出代理变量是否存在，不输出代理地址或凭据；探测绕过 curlrc 和代理，匹配当前没有配置出站代理的 Caddy。
+
+- DNS 查询失败或 curl 退出码 6：检查服务器解析配置及 DNS 出站。
+- IPv4 成功、IPv6 失败：结合当前仅有 IPv4 的拓扑判断；没有公网 IPv6 时，单独的 IPv6 失败不影响 IPv4 方案，不能据此认定就是根因。
+- TCP 耗时非零、TLS 耗时为零且超时：TCP 阶段已完成，继续检查 TLS 握手路径、云出口或中间设备；不关闭证书校验来掩盖问题。
+- 普通 HTTPS 可用而 ACME 不可用：进一步检查目的服务的解析和出口路径，不固定 ACME 的 CDN IP 到 hosts 文件。
+- 宿主机成功、容器失败：检查 Docker DNS、bridge 出口 NAT 和转发规则；最终需要 Caddy 容器也能访问 ACME。
+
+确认默认直连检查和容器均可获取 directory 后，重新运行 `sudo bash scripts/migrate.sh prepare`，成功后再进入 deploy。若本次失败发生在创建备份前，不需要清理状态文件。
+
+依据：[curl 错误码](https://curl.se/libcurl/c/libcurl-errors.html)、[curl 连接计时与选项](https://curl.se/docs/manpage.html)。离线错误处理回归检查：`python3 -m unittest discover -s tests -v`。
+
 ## 第二步：正式切换
 
 prepare 成功后执行。应用 A 的端口映射必须通过 Compose 重建其服务容器生效，会有一次短暂重启；使用相同镜像和相同业务卷，不构建新版本、不升级数据库、不执行数据恢复。Compose 提示旧 caddy 为 orphan 是预期现象，不添加 `--remove-orphans`。
 
 ```bash
-cd /opt/edge-proxy
+cd /opt/edge-proxy-infra
 sudo bash scripts/migrate.sh deploy
 ```
 
@@ -186,7 +213,7 @@ sudo bash scripts/migrate.sh deploy
 ## 第三步：验证
 
 ```bash
-cd /opt/edge-proxy
+cd /opt/edge-proxy-infra
 sudo bash scripts/migrate.sh verify
 ```
 
@@ -208,7 +235,7 @@ curl --noproxy '*' --connect-timeout 10 --max-time 20 \
 证书错误的具体排查：
 
 ```bash
-cd /opt/edge-proxy
+cd /opt/edge-proxy-infra
 sudo docker compose --env-file .env -p edge-proxy -f compose.yaml logs --tail=200 caddy
 sudo docker compose --env-file .env -p edge-proxy -f compose.yaml ps
 sudo docker network inspect public_proxy
@@ -225,7 +252,7 @@ timedatectl status
 该回滚用于本次迁移后立即恢复原 HTTP 80 路由；应用 B 正式上线或业务配置后来变更后，应重新审视回滚范围。
 
 ```bash
-cd /opt/edge-proxy
+cd /opt/edge-proxy-infra
 sudo bash scripts/migrate.sh rollback
 ```
 
@@ -240,7 +267,7 @@ sudo bash scripts/migrate.sh rollback
 1. 在 B 自己的项目目录复制 `templates/second-app/compose.template.yaml` 为 `compose.yaml`，填写其 `.env`，替换服务键占位符，补齐真实健康检查、业务环境和持久化配置。
 2. 确认进程监听容器 `0.0.0.0:实际内部端口`；Compose `expose` 只是声明，不会让进程自动监听。不给 B 添加 `ports`。
 3. 用 B 自己的项目名启动它，检查它确实加入 `public_proxy`，其 network alias 唯一。
-4. 在 `/opt/edge-proxy` 备份当前 Caddyfile，再将 `conf/Caddyfile.app-b.template` 中两个上游占位符替换为真实 network alias 和内部端口，生成候选文件。不要填 Classroom Inbox。
+4. 在 `/opt/edge-proxy-infra` 备份当前 Caddyfile，再将 `conf/Caddyfile.app-b.template` 中两个上游占位符替换为真实 network alias 和内部端口，生成候选文件。不要填 Classroom Inbox。
 5. 在运行中的 Caddy 内 validate 候选配置，验证成功后写入正式文件并 reload。不改变证书卷和 issuer。
 
 示例操作（服务名、镜像和端口均仍需真实应用资料）：
@@ -254,7 +281,7 @@ sudo docker compose --env-file .env -f compose.yaml up -d
 以下在 Caddy 项目目录执行；先复制模板为 `conf/Caddyfile.next`，编辑并替换上游两个占位符。校验和更新操作为：
 
 ```bash
-cd /opt/edge-proxy
+cd /opt/edge-proxy-infra
 # 先在受控目录备份，文件名应使用本次实际时间，避免覆盖已有备份
 sudo cp -p conf/Caddyfile /var/backups/edge-proxy-infra/Caddyfile-before-app-b-$(date -u +%Y%m%dT%H%M%SZ)
 sudo cp conf/Caddyfile.app-b.template conf/Caddyfile.next
