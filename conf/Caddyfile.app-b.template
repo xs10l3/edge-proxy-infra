@@ -5,8 +5,12 @@
 }
 
 :80 {
-	respond /healthz "ok" 200
-	redir https://{$PUBLIC_IP}{uri} 308
+	handle /healthz {
+		respond "ok" 200
+	}
+	handle {
+		redir https://{$PUBLIC_IP}{uri} 308
+	}
 }
 
 https://{$PUBLIC_IP} {
@@ -14,7 +18,7 @@ https://{$PUBLIC_IP} {
 		issuer acme {
 			dir {$ACME_CA}
 			profile shortlived
-			disable_http_challenge
+			# Keep TLS-ALPN-01 and HTTP-01 enabled for automatic selection.
 		}
 	}
 

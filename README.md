@@ -77,12 +77,12 @@ tls {
     issuer acme {
         dir {$ACME_CA}
         profile shortlived
-        disable_http_challenge
+        # Both TLS-ALPN-01 and HTTP-01 are enabled.
     }
 }
 ```
 
-当前策略关闭 HTTP-01，确定使用 **TLS-ALPN-01**。公网 TCP 443 必须原样到达本机 Caddy，不能被另一层 HTTPS 终止服务拦截。TCP 80 仍保留 `/healthz` 和转向 HTTPS 的 HTTP 服务。将来如需开放 HTTP-01 作为备选，备份 Caddyfile 后移除 `disable_http_challenge`；验证入口仍必须是公网 TCP 80，不能是 8080。
+本次已优先尝试 **TLS-ALPN-01**；实际日志显示一个验证节点曾取得挑战证书，但 production 和 staging 均报告 `Connection reset by peer`。2026-11-26 从 Mac 验证公网 HTTP 80 可达，因此现配置保留 TLS-ALPN-01，同时开放 **HTTP-01 作为备选**。具体选择与重试顺序由 Caddy 自动决定，以日志中的 challenge_type 为准，不宣称能固定优先级。HTTP-01 的公网入口必须是 TCP 80，不能是 8080；正式访问仍使用公网 TCP 443。HTTP 挑战由 Caddy 自行处理，不手工创建 challenge 文件。
 
 Let’s Encrypt 的 `shortlived` IP 证书当前有效期为 160 小时。Caddy 持续运行时自动申请、加载、安排续期、重试并参考 CA 的 ARI 提示；保留默认续期机制，不使用固定“90 天证书”的续期脚本、不另装 Certbot、不添加强制重签定时任务。首次签发成功不等于已经观测到续期，后续仍须检查证书序列号和日期变化。
 
@@ -210,6 +210,31 @@ sudo bash scripts/migrate.sh deploy
 
 新 Caddy 初次申请可能需要一些时间；启动成功、日志出现 obtain 开始或端口已映射均不等于证书已签发。失败时贴回日志，不能以 `curl -k` 成功代替有效证书验收。
 
+## 已迁移后的 Caddy 配置修复
+
+已部署的服务器只更新 Caddy 配置，不再执行 prepare 或 deploy。更新前备份当前 Caddyfile，再同步本独立项目的最新 Git 提交。下面以这次启用 HTTP-01 备选为例：
+
+```bash
+cd /opt/edge-proxy-infra
+sudo cp -p conf/Caddyfile /var/backups/edge-proxy-infra/Caddyfile-before-http01-$(date -u +%Y%m%dT%H%M%SZ)
+git pull --ff-only
+sudo docker compose --env-file .env -p edge-proxy -f compose.yaml exec -T caddy \
+  caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+```
+
+只有 validate 成功后才 reload，应用 A 不需要重启，两个 Caddy 卷不变：
+
+```bash
+sudo docker compose --env-file .env -p edge-proxy -f compose.yaml exec -T caddy \
+  caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
+sudo docker logs --since=2m --timestamps --tail=150 edge-proxy-caddy-1
+sudo bash scripts/migrate.sh verify
+```
+
+当前 HTTP 健康路径用互斥 handle 单独响应，避免 Caddy 默认将 redir 排在 respond 之前，导致 `/healthz` 被重定向。旧脚本只判断 curl 成功，308 也会被误认为通过；新脚本要求 200 和 ok。参见 [Caddy 指令执行顺序](https://caddyserver.com/docs/caddyfile/directives#directive-order)。
+
+TLS 日志中的 `served key authentication certificate` 只表示响应了挑战，不代表签发成功。必须看到 production 证书获取成功并通过 verify。日志里的 staging 是 Caddy 失败重试时使用的测试 CA，不能将它的测试证书作为有效生产证书验收。若启用 HTTP-01 后仍失败，保留错误日志并检查对应验证路径，不通过反复 reload 或删除 ACME 数据来强制重试。
+
 ## 第三步：验证
 
 ```bash
@@ -217,7 +242,7 @@ cd /opt/edge-proxy-infra
 sudo bash scripts/migrate.sh verify
 ```
 
-verify 会检查本机端口、应用健康、HTTP healthz、HTTPS 信任链、IP SAN、无 SNI 握手、证书 issuer 及不超过 7 天的证书总有效期。由于应用 B 未上线，HTTPS 返回 503 才是当前预留配置的预期结果。证书尚未签发时 verify 会失败；先检查日志和公网 443，再等待并重试 verify，不反复 deploy。
+verify 会检查本机端口、应用健康、HTTP healthz 的状态 200 和响应 ok、HTTPS 信任链、IP SAN、无 SNI 握手、证书 issuer 及不超过 7 天的证书总有效期。握手暂时失败时有限重试并自动打印签发日志；不会因此重建服务或自动回滚。由于应用 B 未上线，HTTPS 返回 503 才是当前预留配置的预期结果。证书尚未签发时 verify 会失败；先检查日志和公网 443，再等待并重试 verify，不反复 deploy。
 
 在 **Mac 或另一台公网机器**执行，不在服务器本机绕回公网 IP：
 

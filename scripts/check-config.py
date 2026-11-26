@@ -86,7 +86,9 @@ def check_caddy(path):
     issuer = issuers[0]
     require(issuer['ca'] == 'https://acme-v02.api.letsencrypt.org/directory'
             and issuer['profile'] == 'shortlived', 'CA 或证书 profile 不正确')
-    require(issuer['challenges']['http']['disabled'] is True, 'HTTP challenge 未按方案关闭')
+    challenges = issuer.get('challenges', {})
+    require(not challenges.get('http', {}).get('disabled', False), 'HTTP-01 备选验证被关闭')
+    require(not challenges.get('tls-alpn', {}).get('disabled', False), 'TLS-ALPN-01 验证被关闭')
     def walk(x):
         if isinstance(x, dict):
             require(x.get('handler') != 'reverse_proxy', '预留入口不应包含任何上游代理')
@@ -96,7 +98,7 @@ def check_caddy(path):
             for v in x:
                 walk(v)
     walk(c)
-    print('通过：80/443、回环管理 API、Let’s Encrypt shortlived 和无应用上游配置。')
+    print('通过：80/443、回环管理 API、Let’s Encrypt shortlived、TLS-ALPN-01/HTTP-01 和无应用上游配置。')
 
 
 if __name__ == '__main__':
