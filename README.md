@@ -62,7 +62,9 @@ flowchart LR
 | `scripts/migrate.sh` | prepare / deploy / verify / rollback 四阶段迁移 |
 | `scripts/check-config.py` | 配置差异、环境漂移、卷及 ACME 配置检查 |
 
-`templates/classroom-inbox/compose.http.yaml` 的 `build: .` 和 `.env` 必须在 `/opt/classroom-inbox` 解析，不能从模板目录直接启动。脚本会将候选文件放在原应用目录并指定原项目名。应用卷声明为 external，名称和挂载不变，卷缺失时直接失败，不会悄悄创建空数据库卷。
+原 Classroom Inbox 项目的 `compose.yaml` 和 `compose.http.yaml` 现已同步修改为只运行 app、直接发布 8080；本独立项目根目录的 `compose.yaml` 只运行 Caddy。
+
+`templates/classroom-inbox/compose.http.yaml` 只是首次迁移用的输入文件，不能在独立项目目录直接启动。它的 `build: .` 和 `.env` 必须在 `/opt/classroom-inbox` 解析，那里才有原应用的 Dockerfile 和业务环境文件。脚本会将候选文件放在原应用目录并指定原项目名。应用卷声明为 external，名称和挂载不变，卷缺失时直接失败，不会悄悄创建空数据库卷。
 
 ## IP 证书配置
 
@@ -161,6 +163,8 @@ sudo bash scripts/migrate.sh prepare
 此阶段校验 Caddy 版本、时间、端口、ACME 出站与 shortlived profile。将原 Compose、旧 Caddyfile、应用 `.env`、镜像 ID、inspect 和解析配置备份到 root 专用的 `/var/backups/edge-proxy-infra/时间戳-PID/`（目录 0700），生成候选配置及本项目 `.env`。不会替换在线 Compose、重建应用、停止代理、创建网络或申请证书。
 
 备份包含密钥等敏感数据，不要贴回其文件内容或提交 Git。贴回普通终端输出即可。候选配置仅允许端口、APP_URL 和 TRUST_PROXY 变化；其他环境变量有漂移就停止。现有 Caddy 镜像优先用 repository digest 固定，无 digest 时仅为同一镜像 ID 添加本地别名，不下载或升级镜像。现有 Caddy 2.11.9 二进制执行 `adapt`，验证真实解析结果。
+
+首次迁移的 prepare 必须读取服务器原来的 Compose 文件；不要提前用新版 Classroom Inbox 源码覆盖服务器 Compose，deploy 会在备份后负责替换。
 
 prepare 会拒绝覆盖已有 `.env`、候选文件或迁移状态。失败时保留现场，不自动删文件；先检查报错。如果要重新准备，先将上次文件移到受控备份目录，再明确重做，不盲目重复执行。
 

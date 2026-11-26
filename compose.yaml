@@ -2,7 +2,7 @@ name: edge-proxy
 
 services:
   caddy:
-    # server.sh pins this to the inspected, already installed Caddy image.
+    # scripts/migrate.sh pins this to the inspected, already installed Caddy image.
     image: ${CADDY_IMAGE:?Set CADDY_IMAGE to the verified Caddy 2.11.9 image}
     pull_policy: never
     restart: unless-stopped

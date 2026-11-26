@@ -2,6 +2,8 @@ name: classroom-inbox
 
 services:
   app:
+    # Migration input: copied to /opt/classroom-inbox before Compose reads it.
+    # That original application directory contains Dockerfile and .env.
     build: .
     restart: unless-stopped
     init: true
