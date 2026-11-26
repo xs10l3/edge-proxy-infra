@@ -174,7 +174,7 @@ prepare 会拒绝覆盖已有 `.env`、候选文件或迁移状态。失败时�
 
 `curl: (28) SSL connection timeout` 表示向 ACME 服务发起 HTTPS 连接时超时。它检查的是服务器的**出站**网络，与让外部访问本机 443 的入站规则是两个方向。仅凭这条错误，尚不能确定是 IPv6、目标路由、TLS 流量过滤还是其他网络故障。
 
-旧版脚本将 curl 失败后的空响应继续传给 Python，因而产生 JSONDecodeError；Ubuntu apport 随后的 `.../-c` 错误是异常报告的二次错误，不代表项目文件夹名称错误。新版先检查请求退出状态，只有成功响应才进入 JSON/profile 校验，不跳过 ACME 检查。
+旧版脚本将 curl 失败后的空响应继续传给 Python，因而产生 JSONDecodeError；Ubuntu apport 随后的 `.../-c` 错误是异常报告的二次错误，不代表项目文件夹名称错误。新版先检查请求退出状态，只有成功响应才进入 JSON/profile 校验，不跳过 ACME 检查。预检采用这台服务器已验证可用的 IPv4 路径，每次连接时限 15 秒、总时限 30 秒；仅对传输类错误最多尝试 3 次，间隔 2 秒，最坏约 94 秒。每次输出进度并单独保存响应；证书信任错误、HTTP 错误、非法 JSON 或缺少 profile 不重试。IPv4 选择是匹配现有服务器拓扑，并不代表已证明上次超时由 IPv6 引起。重试成功只表明本次 directory 检查通过，证书签发与后续自动续期仍须验收。
 
 若输出为“备份：尚未创建”，此阶段尚未生成迁移配置或切换服务，无需回滚。保持原应用和旧 Caddy 运行，先更新本独立项目的脚本，再运行：
 
@@ -183,7 +183,7 @@ cd /opt/edge-proxy-infra
 sudo bash scripts/diagnose-acme.sh
 ```
 
-诊断不会修改 DNS、路由、防火墙、容器或部署文件，也不申请证书。输出包含 DNS、默认/IPv4/IPv6 对比、TCP 与 TLS 耗时、staging/普通 HTTPS 对比及现有 Caddy 容器的请求结果。只输出代理变量是否存在，不输出代理地址或凭据；探测绕过 curlrc 和代理，匹配当前没有配置出站代理的 Caddy。
+诊断不会修改 DNS、路由、防火墙、容器或部署文件，也不申请证书。输出包含 DNS、默认/IPv4/IPv6 对比、TCP 与 TLS 耗时、TLS 1.2/1.3 对比、staging/普通 HTTPS 对比及现有 Caddy 容器的请求结果。只输出代理变量是否存在，不输出代理地址或凭据；探测绕过 curlrc 和代理，匹配当前没有配置出站代理的 Caddy。
 
 - DNS 查询失败或 curl 退出码 6：检查服务器解析配置及 DNS 出站。
 - IPv4 成功、IPv6 失败：结合当前仅有 IPv4 的拓扑判断；没有公网 IPv6 时，单独的 IPv6 失败不影响 IPv4 方案，不能据此认定就是根因。
@@ -191,7 +191,7 @@ sudo bash scripts/diagnose-acme.sh
 - 普通 HTTPS 可用而 ACME 不可用：进一步检查目的服务的解析和出口路径，不固定 ACME 的 CDN IP 到 hosts 文件。
 - 宿主机成功、容器失败：检查 Docker DNS、bridge 出口 NAT 和转发规则；最终需要 Caddy 容器也能访问 ACME。
 
-确认默认直连检查和容器均可获取 directory 后，重新运行 `sudo bash scripts/migrate.sh prepare`，成功后再进入 deploy。若本次失败发生在创建备份前，不需要清理状态文件。
+确认 IPv4 直连检查和容器均可获取 directory 后，重新运行 `sudo bash scripts/migrate.sh prepare`，成功后再进入 deploy。若本次失败发生在创建备份前，不需要清理状态文件。
 
 依据：[curl 错误码](https://curl.se/libcurl/c/libcurl-errors.html)、[curl 连接计时与选项](https://curl.se/docs/manpage.html)。离线错误处理回归检查：`python3 -m unittest discover -s tests -v`。
 

@@ -41,6 +41,8 @@ ip -6 route show default
 
 probe 'ACME production 默认地址族' "$TASK_CA"
 probe 'ACME production IPv4' "$TASK_CA" -4
+probe 'ACME production IPv4 / TLS 1.2 对比' "$TASK_CA" -4 --tlsv1.2 --tls-max 1.2
+probe 'ACME production IPv4 / TLS 1.3 对比' "$TASK_CA" -4 --tlsv1.3 --tls-max 1.3
 probe 'ACME production IPv6（无公网 IPv6 时失败可预期）' "$TASK_CA" -6
 probe 'ACME staging IPv4，仅连通性对比' https://acme-staging-v02.api.letsencrypt.org/directory -4
 probe 'Ubuntu 网站 IPv4，普通 HTTPS 对比' https://ubuntu.com/ -4
@@ -61,3 +63,4 @@ else
 fi
 printf '\n诊断结束，失败探测数=%s（其中 IPv6 可因无路由而失败）。请贴回输出。\n' "$TASK_FAILURES"
 printf '请勿仅凭失败计数判断根因；要结合 DNS、TCP、TLS 阶段及宿主机/容器差异。\n'
+printf 'TLS 协议对比仅用于定位，不会修改 Caddy 的 TLS 配置。\n'
