@@ -1,0 +1,23 @@
+{
+	admin 127.0.0.1:2019
+	default_sni {$PUBLIC_IP}
+	auto_https disable_redirects
+}
+
+:80 {
+	respond /healthz "ok" 200
+	redir https://{$PUBLIC_IP}{uri} 308
+}
+
+https://{$PUBLIC_IP} {
+	tls {
+		issuer acme {
+			dir {$ACME_CA}
+			profile shortlived
+			disable_http_challenge
+		}
+	}
+
+	# Application B does not exist yet. No upstream is configured.
+	respond "Application B has not been deployed.\n" 503
+}

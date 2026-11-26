@@ -1,0 +1,280 @@
+# 独立 Caddy 公网入口与双应用部署
+
+这是一个独立的基础设施 Git 项目，不包含 Classroom Inbox 源码、密钥、数据库或证书。服务器部署目录为 `/opt/edge-proxy`。应用 A 直接通过 HTTP 8080 对外服务；本项目的 Caddy 为未来应用 B 提供 HTTPS 入口。
+
+## 已核实的现状与边界
+
+2026-11-26 根据服务器实际命令输出核实：
+
+| 项目 | 当前状态 |
+| --- | --- |
+| Docker / Compose | 29.9.3 / v5.7.0 |
+| Caddy | 实际二进制 v2.11.9；原镜像标签为 `caddy:2-alpine` |
+| 实际 Caddy 配置 | 仅监听 `:80`，反代 `app:3000`；管理 API 可从容器回环读取 |
+| 宿主机发布端口 | TCP 80；TCP 443、8080 空闲 |
+| 原网络 | `classroom-inbox_default`，普通 bridge，连接 app 和旧 Caddy |
+| 应用卷 | `classroom-inbox_classroom_data` → `/app/.data` |
+| 证书与配置卷 | `classroom-inbox_caddy_data` → `/data`；`classroom-inbox_caddy_config` → `/config` |
+| 应用状态 | healthy |
+| 原应用环境 | `APP_URL=http://113.44.1.240`；`TRUST_PROXY=true`；`COOKIE_SECURE=false` |
+| 防火墙 | UFW inactive；Docker 已建立 iptables/nft NAT 与转发规则 |
+| 时间 | NTP active；System clock synchronized: yes |
+| 网卡 | 私网 IPv4 `192.168.0.224`；公网地址不在服务器网卡上 |
+| 云侧 | 用户确认公网 IP 绑定、安全组和映射正确；尚待外网探测验证 |
+
+原 `docker ps` 中的 `443/tcp`、`2019/tcp` 是镜像声明的容器端口，**不代表发布到公网或存在实际监听**。现有 443 未发布，80 才有宿主机映射。
+
+已取得授权的两项应用环境例外：`APP_URL` 改为 `http://113.44.1.240:8080`；`TRUST_PROXY` 改为 `false`。前者避免提交被同源校验拒绝及分享链接仍指向旧地址；后者避免直接访问时信任客户端伪造的 `X-Forwarded-For`。通过应用 Compose 的 environment 覆盖这两项，原 `.env` 文件不改，其余环境变量逐项比对。
+
+本地完成文件和静态检查不等于服务器部署成功。证书签发、外网可达、浏览器业务流程和后续自动续期必须在服务器及外网验收。
+
+## 最终架构
+
+```mermaid
+flowchart LR
+    U[公网用户] -->|HTTP TCP 8080| P[宿主机 0.0.0.0:8080]
+    P -->|直接映射 3000| A[Classroom Inbox]
+    A --- DA[原有业务数据卷]
+    U -->|HTTP TCP 80| C[独立 Caddy]
+    U -->|HTTPS TCP 443| C
+    C --- DC[原有 /data 和 /config 卷]
+    C --> N[external 网络 public_proxy]
+    N -.未来真实内部端口.-> B[未来应用 B]
+```
+
+- 应用 A 保留原项目名、镜像和业务卷；发布 `0.0.0.0:8080:3000`；完全不经过反向代理。保留原 default 网络，不连接代理网络。
+- Caddy 不依赖应用 A，不接入其 default 网络，不再配置任何指向 A 的上游。
+- B 未开发，不启动任何 B 容器。HTTPS 预留入口由 Caddy 自身返回 HTTP **503**，这是当前阶段的预期业务响应。
+- 同一 IP 的默认 443 入口预留给 B；A 使用独立的 HTTP 8080。
+- 原 Caddy 容器仅停止保留，用于立即回滚；其 `unless-stopped` 策略在手工停止后不会随 Docker 重启自行启动。A 的新 Compose 已移除 caddy 服务。
+
+## 文件
+
+| 路径 | 用途 |
+| --- | --- |
+| `compose.yaml` | 独立 Caddy 完整部署配置，复用原证书卷 |
+| `.env.example` | 本项目非业务环境配置示例 |
+| `conf/Caddyfile` | 当前可启用的 HTTPS 预留入口，完整配置 |
+| `conf/Caddyfile.app-b.template` | B 真正上线时使用的完整 Caddyfile 模板 |
+| `templates/classroom-inbox/compose.http.yaml` | A 的完整目标 Compose：直连 8080，无代理服务 |
+| `templates/second-app/compose.template.yaml` | B 的独立 Compose 模板，不发布业务端口 |
+| `templates/second-app/.env.example` | B 的真实部署参数占位符 |
+| `scripts/migrate.sh` | prepare / deploy / verify / rollback 四阶段迁移 |
+| `scripts/check-config.py` | 配置差异、环境漂移、卷及 ACME 配置检查 |
+
+`templates/classroom-inbox/compose.http.yaml` 的 `build: .` 和 `.env` 必须在 `/opt/classroom-inbox` 解析，不能从模板目录直接启动。脚本会将候选文件放在原应用目录并指定原项目名。应用卷声明为 external，名称和挂载不变，卷缺失时直接失败，不会悄悄创建空数据库卷。
+
+## IP 证书配置
+
+Caddy 2.11.9 的 ACME issuer 支持 `profile shortlived`。IP 站点必须显式选择支持 IP 的 ACME issuer，不能只写 IP 地址后就假定会获得公开信任证书。此项目显式使用 Let’s Encrypt production directory，避免隐式使用内部 CA。
+
+```caddyfile
+tls {
+    issuer acme {
+        dir {$ACME_CA}
+        profile shortlived
+        disable_http_challenge
+    }
+}
+```
+
+当前策略关闭 HTTP-01，确定使用 **TLS-ALPN-01**。公网 TCP 443 必须原样到达本机 Caddy，不能被另一层 HTTPS 终止服务拦截。TCP 80 仍保留 `/healthz` 和转向 HTTPS 的 HTTP 服务。将来如需开放 HTTP-01 作为备选，备份 Caddyfile 后移除 `disable_http_challenge`；验证入口仍必须是公网 TCP 80，不能是 8080。
+
+Let’s Encrypt 的 `shortlived` IP 证书当前有效期为 160 小时。Caddy 持续运行时自动申请、加载、安排续期、重试并参考 CA 的 ARI 提示；保留默认续期机制，不使用固定“90 天证书”的续期脚本、不另装 Certbot、不添加强制重签定时任务。首次签发成功不等于已经观测到续期，后续仍须检查证书序列号和日期变化。
+
+`default_sni {$PUBLIC_IP}` 用于按 IP 访问时不携带 SNI 的客户端，避免 NAT/Docker 下只看到容器私网地址导致无法选取公网 IP 证书。验收时使用无 SNI 握手和 IP SAN 校验。
+
+两个原 Caddy 卷通过 external + 精确 name 引用，迁移前停止旧写入者并备份；不清空证书，不移除 ACME 账户或锁文件。管理 API 绑定容器 `127.0.0.1:2019`，Compose 不发布 2019。
+
+官方依据：
+
+- [Caddy 2.11.9 ACME issuer：profile 和 challenge 配置](https://github.com/caddyserver/caddy/blob/v2.11.9/modules/caddytls/acmeissuer.go)
+- [Caddy 2.11.9：IP 证书应显式配置 issuer](https://github.com/caddyserver/caddy/blob/v2.11.9/caddyconfig/httpcaddyfile/tlsapp.go)
+- [Let’s Encrypt 短期与 IP 证书正式可用](https://letsencrypt.org/2026/01/15/6day-and-ip-general-availability)
+- [Let’s Encrypt challenge 端口与 IP 支持](https://letsencrypt.org/docs/challenge-types/)
+- [Caddy default_sni](https://caddyserver.com/docs/caddyfile/options#default_sni)
+- [Caddy 自动 HTTPS、持久存储与续期](https://caddyserver.com/docs/automatic-https)
+
+## 云侧、防火墙与 Docker 网络
+
+| 公网入站 | 映射到服务器 | 用途 |
+| --- | --- | --- |
+| TCP 80 | `192.168.0.224:80` | Caddy HTTP；需要时可用于 HTTP-01 |
+| TCP 443 | `192.168.0.224:443` | Caddy HTTPS 和 TLS-ALPN-01，必须开放 |
+| TCP 8080 | `192.168.0.224:8080` | 应用 A 直接 HTTP |
+| UDP 443，可选 | `192.168.0.224:443/udp` | HTTP/3；默认 Compose 未发布 |
+| SSH 实际管理端口 | 按原配置 | 保留原规则，限制管理员来源 |
+
+云平台若使用弹性公网 IP 的整机一对一 NAT，只需确认绑定关系和安全组；若使用显式 DNAT，则逐项建立上述映射。证书验证需允许全球 CA 验证节点访问 443，不适合只允许管理员单个 IP。只在使用 IPv6 时增加对应 IPv6 放行；当前方案仅发布 IPv4。
+
+允许服务器及 Caddy 容器向 ACME 服务发起出站 TCP 443，保留可用的 DNS 与 NTP 出站。UFW 当前 inactive，不需要为了本方案贸然启用或重置。Docker 发布端口可能绕过 UFW 的常规 INPUT 规则，应结合云安全组和 Docker 转发链验收；不要手工清空 Docker 的 iptables/nftables 规则，也不要关闭 Docker 的规则管理。
+
+不开放 3000、2019、数据库端口或应用 B 的内部端口。见 [Docker 与 UFW](https://docs.docker.com/engine/network/packet-filtering-firewalls/#docker-and-ufw)。
+
+代理网络的独立创建命令如下，迁移脚本 deploy 阶段会负责创建，不必重复执行：
+
+```bash
+sudo docker network create --driver bridge public_proxy
+```
+
+此网络不设 `--internal`，以便 Caddy访问外部 ACME 服务；“应用 B 只在内部网络提供业务服务”通过不配置 ports 实现。B 如有数据库，可另外建立其私有 internal 网络，仅将 Web 服务接到 public_proxy。跨 Compose 网络连接由两边相同的 `external: true / name: public_proxy` 持久声明完成。
+
+临时诊断连接命令如下，容器名和别名必须替换成未来真实值；正式部署采用模板中的 networks 声明，不依赖手工连接：
+
+```bash
+sudo docker network connect --alias APP_B_NETWORK_ALIAS_PLACEHOLDER \
+  public_proxy APP_B_CONTAINER_NAME_PLACEHOLDER
+```
+
+## 上传 Git 与部署项目
+
+本地仓库只保存本项目文件。不要把服务器原 `.env`、Docker 卷、`/var/backups` 或检查输出复制进来。忽略规则不是保密措施的替代品，提交前检查暂存文件。
+
+```bash
+git status --short
+git add .
+git diff --cached --stat
+git commit -m "Add independent Caddy ingress deployment"
+git remote add origin YOUR_GIT_REPOSITORY_URL
+git push -u origin HEAD
+```
+
+以上 Git 命令在本独立项目根目录执行。`YOUR_GIT_REPOSITORY_URL` 替换为自己的空仓库 URL。没有创建远端仓库，也没有执行推送。
+
+服务器可将此 Git 项目克隆到 `/opt/edge-proxy`。目录已有内容时先检查，不覆盖。也可将不含 `.git` 的交付压缩包上传后解压到该目录；不要上传整个 Classroom Inbox 仓库。
+
+```bash
+# 服务器，填写自己的 Git 仓库 URL；目录应尚不存在
+sudo git clone YOUR_GIT_REPOSITORY_URL /opt/edge-proxy
+cd /opt/edge-proxy
+```
+
+## 第一步：备份与准备，不切换服务
+
+脚本专门针对上文已经检查的现有服务器，原业务路径固定为 `/opt/classroom-inbox`，公网 IP 固定为 `113.44.1.240`。若目标环境变了，先重新检查并调整脚本和模板，不要直接执行。
+
+```bash
+cd /opt/edge-proxy
+sudo bash scripts/migrate.sh prepare
+```
+
+此阶段校验 Caddy 版本、时间、端口、ACME 出站与 shortlived profile。将原 Compose、旧 Caddyfile、应用 `.env`、镜像 ID、inspect 和解析配置备份到 root 专用的 `/var/backups/edge-proxy-infra/时间戳-PID/`（目录 0700），生成候选配置及本项目 `.env`。不会替换在线 Compose、重建应用、停止代理、创建网络或申请证书。
+
+备份包含密钥等敏感数据，不要贴回其文件内容或提交 Git。贴回普通终端输出即可。候选配置仅允许端口、APP_URL 和 TRUST_PROXY 变化；其他环境变量有漂移就停止。现有 Caddy 镜像优先用 repository digest 固定，无 digest 时仅为同一镜像 ID 添加本地别名，不下载或升级镜像。现有 Caddy 2.11.9 二进制执行 `adapt`，验证真实解析结果。
+
+prepare 会拒绝覆盖已有 `.env`、候选文件或迁移状态。失败时保留现场，不自动删文件；先检查报错。如果要重新准备，先将上次文件移到受控备份目录，再明确重做，不盲目重复执行。
+
+## 第二步：正式切换
+
+prepare 成功后执行。应用 A 的端口映射必须通过 Compose 重建其服务容器生效，会有一次短暂重启；使用相同镜像和相同业务卷，不构建新版本、不升级数据库、不执行数据恢复。Compose 提示旧 caddy 为 orphan 是预期现象，不添加 `--remove-orphans`。
+
+```bash
+cd /opt/edge-proxy
+sudo bash scripts/migrate.sh deploy
+```
+
+脚本重新检查配置校验和及环境漂移，创建代理网络，调用应用已有在线 SQLite 备份脚本，并将一致性快照复制到受控备份目录。随后替换 A 的 Compose，只重建 app，确认 8080 健康；再停止旧 Caddy，确认其两个卷没有其他运行写入者，完整打包保存 /data 和 /config，最后启动独立 Caddy。数据库备份不使用直接复制活动 SQLite 文件的方式。
+
+应用 A 原 `.env` 和 `deploy/Caddyfile.http` 均不改。新 Compose 中的 environment 优先级高于 env_file，因此有效 APP_URL 是带 8080 的新值。以后维护 A 应继续使用此目标 Compose，避免原仓库中的其他 Compose 配置重新启用旧代理。
+
+新 Caddy 初次申请可能需要一些时间；启动成功、日志出现 obtain 开始或端口已映射均不等于证书已签发。失败时贴回日志，不能以 `curl -k` 成功代替有效证书验收。
+
+## 第三步：验证
+
+```bash
+cd /opt/edge-proxy
+sudo bash scripts/migrate.sh verify
+```
+
+verify 会检查本机端口、应用健康、HTTP healthz、HTTPS 信任链、IP SAN、无 SNI 握手、证书 issuer 及不超过 7 天的证书总有效期。由于应用 B 未上线，HTTPS 返回 503 才是当前预留配置的预期结果。证书尚未签发时 verify 会失败；先检查日志和公网 443，再等待并重试 verify，不反复 deploy。
+
+在 **Mac 或另一台公网机器**执行，不在服务器本机绕回公网 IP：
+
+```bash
+curl --noproxy '*' --connect-timeout 10 --max-time 20 \
+  -fsS http://113.44.1.240:8080/api/health
+curl --noproxy '*' --connect-timeout 10 --max-time 20 \
+  -fsS http://113.44.1.240/healthz
+curl --noproxy '*' --connect-timeout 10 --max-time 20 \
+  -sS -o /dev/null -w 'HTTPS status=%{http_code}\n' https://113.44.1.240/
+```
+
+第三条保留完整 TLS 校验，预期 HTTP 503。前两条预期正常响应。在浏览器打开 `http://113.44.1.240:8080`，检查登录、提交、上传、分享链接和原数据；旧地址生成的链接需使用新端口重新分享，不通过 80 代理兼容旧链接。
+
+证书错误的具体排查：
+
+```bash
+cd /opt/edge-proxy
+sudo docker compose --env-file .env -p edge-proxy -f compose.yaml logs --tail=200 caddy
+sudo docker compose --env-file .env -p edge-proxy -f compose.yaml ps
+sudo docker network inspect public_proxy
+sudo docker volume inspect classroom-inbox_caddy_data classroom-inbox_caddy_config
+timedatectl status
+```
+
+常见阻断条件：公网 443 未 DNAT 到本机 443、安全组或云防火墙拦截、前置设备终止 TLS/过滤 `acme-tls/1`、容器 DNS 或出站 443 不通、PUBLIC_IP 填错或地址不可公开验证、CA 限流/拒绝 profile、持久卷不可写、系统时间错误。以实际日志定位原因；条件未满足就保留“未签发”的状态，不换成 internal 证书冒充成功。
+
+后续证书检查可重复运行 verify，并比较 issuer、序列号和有效期；首次签发后需在后续续期窗口确认已自动换发。无需通过删除证书、重建卷或强制重启触发续期。
+
+## 回滚
+
+该回滚用于本次迁移后立即恢复原 HTTP 80 路由；应用 B 正式上线或业务配置后来变更后，应重新审视回滚范围。
+
+```bash
+cd /opt/edge-proxy
+sudo bash scripts/migrate.sh rollback
+```
+
+顺序为停止独立 Caddy、恢复备份中的 A Compose、用相同镜像重建 app、启动原 `classroom-inbox-caddy-1`，然后检查原 HTTP health。原 `.env` 和旧 Caddyfile 没改过，不需覆盖。不会恢复旧数据库，不会覆盖续期后的 ACME 状态，也不删除新网络或任何容器、卷、镜像。
+
+回滚后独立 Caddy 容器仍然保留但处于停止状态，代理网络也保留。不要直接再次执行 deploy：脚本会拒绝重复切换，先保留日志并重新检查。
+
+## 应用 B 将来上线
+
+目前不要运行这个模板；其中没有真实 B 镜像、名称或内部端口。未来步骤：
+
+1. 在 B 自己的项目目录复制 `templates/second-app/compose.template.yaml` 为 `compose.yaml`，填写其 `.env`，替换服务键占位符，补齐真实健康检查、业务环境和持久化配置。
+2. 确认进程监听容器 `0.0.0.0:实际内部端口`；Compose `expose` 只是声明，不会让进程自动监听。不给 B 添加 `ports`。
+3. 用 B 自己的项目名启动它，检查它确实加入 `public_proxy`，其 network alias 唯一。
+4. 在 `/opt/edge-proxy` 备份当前 Caddyfile，再将 `conf/Caddyfile.app-b.template` 中两个上游占位符替换为真实 network alias 和内部端口，生成候选文件。不要填 Classroom Inbox。
+5. 在运行中的 Caddy 内 validate 候选配置，验证成功后写入正式文件并 reload。不改变证书卷和 issuer。
+
+示例操作（服务名、镜像和端口均仍需真实应用资料）：
+
+```bash
+# B 的项目目录，真实参数和业务配置填好后才运行
+sudo docker compose --env-file .env -f compose.yaml config --quiet
+sudo docker compose --env-file .env -f compose.yaml up -d
+```
+
+以下在 Caddy 项目目录执行；先复制模板为 `conf/Caddyfile.next`，编辑并替换上游两个占位符。校验和更新操作为：
+
+```bash
+cd /opt/edge-proxy
+# 先在受控目录备份，文件名应使用本次实际时间，避免覆盖已有备份
+sudo cp -p conf/Caddyfile /var/backups/edge-proxy-infra/Caddyfile-before-app-b-$(date -u +%Y%m%dT%H%M%SZ)
+sudo cp conf/Caddyfile.app-b.template conf/Caddyfile.next
+sudo nano conf/Caddyfile.next
+sudo docker compose --env-file .env -p edge-proxy -f compose.yaml exec -T caddy \
+  caddy validate --config /etc/caddy/Caddyfile.next --adapter caddyfile
+# 上条成功后再执行；目录挂载支持替换配置文件并 reload
+sudo cp conf/Caddyfile.next conf/Caddyfile
+sudo docker compose --env-file .env -p edge-proxy -f compose.yaml exec -T caddy \
+  caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
+```
+
+reload 成功后再从公网验收 B 的真实业务响应。回滚 B 的代理规则时，用此次备份生成候选、validate 后覆盖并 reload，无需回滚数据库或证书。
+
+## 验收状态记录
+
+| 检查项 | 本次执行后的目标 | 当前交付状态 |
+| --- | --- | --- |
+| `http://113.44.1.240:8080` | A 正常访问、提交和上传 | 等待服务器执行与浏览器验证 |
+| `https://113.44.1.240` | 有效 LE IP TLS；当前 503，未来 B 的真实响应 | 等待签发及公网验证 |
+| TCP 80 / 443 / 8080 | Caddy / Caddy / A 分别发布 | 配置已提供，未声称已部署 |
+| 证书 | shortlived，IP SAN、公开信任、issuer 为 LE | 等待 verify |
+| 续期 | Caddy 持续自动管理 | 配置已提供，需后续观察换发 |
+| 持久化 | 原业务、证书和 ACME 状态保留 | 迁移前备份，迁移后复核 |
+| 隔离 | A 不经过代理；B 只加入内部代理网络 | 配置和模板已提供 |
+
+不执行 `docker compose down -v`、prune、删除卷/镜像/网络或手工删除容器，不安装其他代理，不使用 Cloudflare，不发布 Caddy 管理 API。

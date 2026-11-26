@@ -1,0 +1,42 @@
+name: edge-proxy
+
+services:
+  caddy:
+    # server.sh pins this to the inspected, already installed Caddy image.
+    image: ${CADDY_IMAGE:?Set CADDY_IMAGE to the verified Caddy 2.11.9 image}
+    pull_policy: never
+    restart: unless-stopped
+    environment:
+      PUBLIC_IP: ${PUBLIC_IP:?Set the real public IPv4 address}
+      ACME_CA: ${ACME_CA:-https://acme-v02.api.letsencrypt.org/directory}
+    ports:
+      - '0.0.0.0:80:80/tcp'
+      - '0.0.0.0:443:443/tcp'
+      # Optional HTTP/3; enable the matching cloud rule before uncommenting.
+      # - '0.0.0.0:443:443/udp'
+    volumes:
+      - ./conf:/etc/caddy:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - proxy
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: '3'
+
+networks:
+  proxy:
+    external: true
+    name: public_proxy
+
+volumes:
+  caddy_data:
+    external: true
+    name: classroom-inbox_caddy_data
+  caddy_config:
+    external: true
+    name: classroom-inbox_caddy_config

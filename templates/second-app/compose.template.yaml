@@ -1,0 +1,23 @@
+# TEMPLATE ONLY. No actual application name, image, or port is assumed.
+name: ${APP_B_PROJECT_NAME:?Set the actual application B Compose project name}
+
+services:
+  # Replace this service key with the actual application's service name.
+  app_b_service_placeholder:
+    image: ${APP_B_IMAGE:?Set the actual application B image}
+    container_name: ${APP_B_CONTAINER_NAME:?Set the actual application B container name}
+    restart: unless-stopped
+    expose:
+      - '${APP_B_INTERNAL_PORT:?Set the actual container listening port}'
+    # No ports: publish section. Application B is reachable through Caddy only.
+    networks:
+      proxy:
+        aliases:
+          - ${APP_B_NETWORK_ALIAS:?Set a unique Docker network alias}
+    # Add the real application's environment, secrets, healthcheck, volumes,
+    # command, and any separate database network when its design is known.
+
+networks:
+  proxy:
+    external: true
+    name: public_proxy

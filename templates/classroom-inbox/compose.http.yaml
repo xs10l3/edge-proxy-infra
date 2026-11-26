@@ -1,0 +1,35 @@
+name: classroom-inbox
+
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    init: true
+    env_file: .env
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: 3000
+      NITRO_BUN_IDLE_TIMEOUT: '240'
+      DATA_DIR: /app/.data
+      COOKIE_SECURE: 'false'
+      TRUST_PROXY: 'false'
+      APP_URL: http://113.44.1.240:8080
+    volumes:
+      - classroom_data:/app/.data
+    expose:
+      - '3000'
+    ports:
+      - '0.0.0.0:8080:3000'
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: '3'
+
+volumes:
+  classroom_data:
+    external: true
+    name: classroom-inbox_classroom_data
